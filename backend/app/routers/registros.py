@@ -1,58 +1,84 @@
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlmodel import Session, select
 
-from app import store
+from app import models
+from app.auth.dependencias import professor_atual
+from app.database import get_session
+from app.routers.acesso import aluno_do_professor, registro_do_professor
 from app.schemas.registro import Registro, RegistroAtualizar, RegistroCriar
 
 router = APIRouter(prefix="/registros", tags=["Registros"])
 
 
-def _validar_referencias(aluno_id: int, habilidade_id: int) -> None:
-    if not any(a.id == aluno_id for a in store.alunos):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Aluno {aluno_id} não encontrado")
-    if not any(h.id == habilidade_id for h in store.habilidades):
+def _habilidade_existe(session: Session, habilidade_id: int) -> None:
+    if session.get(models.Habilidade, habilidade_id) is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, f"Habilidade {habilidade_id} não encontrada"
         )
 
 
-def _achar_registro(registro_id: int) -> Registro:
-    for registro in store.registros:
-        if registro.id == registro_id:
-            return registro
-    raise HTTPException(status.HTTP_404_NOT_FOUND, "Registro não encontrado")
-
-
 @router.get("", response_model=list[Registro])
-def listar_registros(aluno_id: int | None = Query(default=None, alias="alunoId")):
-    if aluno_id is None:
-        return store.registros
-    return [r for r in store.registros if r.aluno_id == aluno_id]
+def listar_registros(
+    aluno_id: int | None = Query(default=None, alias="alunoId"),
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    consulta = (
+        select(models.Registro)
+        .join(models.Aluno, models.Registro.aluno_id == models.Aluno.id)
+        .join(models.Turma, models.Aluno.turma_id == models.Turma.id)
+        .where(models.Turma.professor_id == professor.id)
+    )
+    if aluno_id is not None:
+        consulta = consulta.where(models.Registro.aluno_id == aluno_id)
+    return session.exec(consulta.order_by(models.Registro.id)).all()
 
 
 @router.post("", response_model=list[Registro], status_code=status.HTTP_201_CREATED)
-def criar_registros(lista: list[RegistroCriar]):
-    """Cria um ou vários registros (o registro em massa da turma usa a lista)."""
+def criar_registros(
+    lista: list[RegistroCriar],
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    """Cria um ou vários registros de uma vez (o registro em massa da turma)."""
     for item in lista:
-        _validar_referencias(item.aluno_id, item.habilidade_id)
-    criados = []
-    for item in lista:
-        registro = Registro(id=store.proximo_id(store.registros), **item.model_dump())
-        store.registros.append(registro)
-        criados.append(registro)
-    return criados
+        aluno_do_professor(session, item.aluno_id, professor)
+        _habilidade_existe(session, item.habilidade_id)
+
+    novos = [models.Registro(**item.model_dump()) for item in lista]
+    session.add_all(novos)
+    session.commit()  # tudo ou nada: se algo falhar, nenhum registro é salvo
+    for registro in novos:
+        session.refresh(registro)
+    return novos
 
 
 @router.put("/{registro_id}", response_model=Registro)
-def editar_registro(registro_id: int, dados: RegistroAtualizar):
-    registro = _achar_registro(registro_id)
+def editar_registro(
+    registro_id: int,
+    dados: RegistroAtualizar,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    registro = registro_do_professor(session, registro_id, professor)
     mudancas = dados.model_dump(exclude_unset=True)
-    if "habilidade_id" in mudancas:
-        _validar_referencias(registro.aluno_id, mudancas["habilidade_id"])
+    if mudancas.get("habilidade_id") is not None:
+        _habilidade_existe(session, mudancas["habilidade_id"])
     for campo, valor in mudancas.items():
-        setattr(registro, campo, valor)
+        if valor is not None:
+            setattr(registro, campo, valor)
+    session.add(registro)
+    session.commit()
+    session.refresh(registro)
     return registro
 
 
 @router.delete("/{registro_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remover_registro(registro_id: int):
-    store.registros.remove(_achar_registro(registro_id))
+def remover_registro(
+    registro_id: int,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    registro = registro_do_professor(session, registro_id, professor)
+    session.delete(registro)
+    session.commit()

@@ -1,17 +1,19 @@
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlmodel import Session
 
-from app import store
 from app.auth.tokens import ler_token
-from app.schemas.auth import ProfessorBD
+from app.database import get_session
+from app.models import Professor
 
 _esquema = HTTPBearer(auto_error=False)
 
 
 def professor_atual(
     credenciais: HTTPAuthorizationCredentials | None = Depends(_esquema),
-) -> ProfessorBD:
+    session: Session = Depends(get_session),
+) -> Professor:
     nao_autenticado = HTTPException(
         status.HTTP_401_UNAUTHORIZED,
         "Não autenticado",
@@ -23,7 +25,7 @@ def professor_atual(
         professor_id = ler_token(credenciais.credentials)
     except (jwt.PyJWTError, KeyError, ValueError):
         raise nao_autenticado
-    for professor in store.professores:
-        if professor.id == professor_id:
-            return professor
-    raise nao_autenticado
+    professor = session.get(Professor, professor_id)
+    if professor is None:
+        raise nao_autenticado
+    return professor

@@ -1,6 +1,5 @@
-from app.schemas.aluno import Aluno
-from app.schemas.habilidade import Habilidade
-from app.schemas.registro import Registro
+from app.models import Aluno, Habilidade, Registro
+from app.schemas.sugestao import HabilidadeTurma
 from app.schemas.sugestao import HabilidadeTurma
 from app.services.registros import registros_atuais
 

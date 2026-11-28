@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.8-flash"
     jwt_secret: str
     jwt_expira_minutos: int = 120
+    database_url: str = "sqlite:///./local.db"
 
 
 settings = Settings()
-

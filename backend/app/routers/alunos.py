@@ -1,73 +1,103 @@
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlmodel import Session, select
 
-from app import store
+from app import models
+from app.auth.dependencias import professor_atual
+from app.database import get_session
+from app.routers.acesso import aluno_do_professor, turma_do_professor
+from app.routers.ia_erros import tratar_erros_ia
 from app.schemas.aluno import Aluno, AlunoAtualizar, AlunoCriar
-
 from app.schemas.sugestao import SugestaoIA
 from app.services import ia
 from app.services.registros import registros_atuais
 
-from app.routers.ia_erros import tratar_erros_ia
-
 router = APIRouter(prefix="/alunos", tags=["Alunos"])
 
 
-def _achar_aluno(aluno_id: int) -> Aluno:
-    for aluno in store.alunos:
-        if aluno.id == aluno_id:
-            return aluno
-    raise HTTPException(status.HTTP_404_NOT_FOUND, "Aluno não encontrado")
-
-
 @router.get("", response_model=list[Aluno])
-def listar_alunos(turma_id: int | None = Query(default=None, alias="turmaId")):
-    if turma_id is None:
-        return store.alunos
-    return [a for a in store.alunos if a.turma_id == turma_id]
+def listar_alunos(
+    turma_id: int | None = Query(default=None, alias="turmaId"),
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    consulta = (
+        select(models.Aluno)
+        .join(models.Turma, models.Aluno.turma_id == models.Turma.id)
+        .where(models.Turma.professor_id == professor.id)
+    )
+    if turma_id is not None:
+        consulta = consulta.where(models.Aluno.turma_id == turma_id)
+    return session.exec(consulta.order_by(models.Aluno.id)).all()
 
 
 @router.get("/{aluno_id}", response_model=Aluno)
-def buscar_aluno(aluno_id: int):
-    return _achar_aluno(aluno_id)
+def buscar_aluno(
+    aluno_id: int,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    return aluno_do_professor(session, aluno_id, professor)
 
 
 @router.post("", response_model=Aluno, status_code=status.HTTP_201_CREATED)
-def criar_aluno(dados: AlunoCriar):
-    if not any(t.id == dados.turma_id for t in store.turmas):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Turma não encontrada")
-    aluno = Aluno(id=store.proximo_id(store.alunos), **dados.model_dump())
-    store.alunos.append(aluno)
+def criar_aluno(
+    dados: AlunoCriar,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    turma_do_professor(session, dados.turma_id, professor)  # 404 se não for dele
+    aluno = models.Aluno(**dados.model_dump())
+    session.add(aluno)
+    session.commit()
+    session.refresh(aluno)
     return aluno
 
 
 @router.put("/{aluno_id}", response_model=Aluno)
-def editar_aluno(aluno_id: int, dados: AlunoAtualizar):
-    aluno = _achar_aluno(aluno_id)
+def editar_aluno(
+    aluno_id: int,
+    dados: AlunoAtualizar,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    aluno = aluno_do_professor(session, aluno_id, professor)
     aluno.nome = dados.nome
+    session.add(aluno)
+    session.commit()
+    session.refresh(aluno)
     return aluno
 
 
 @router.delete("/{aluno_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remover_aluno(aluno_id: int):
-    aluno = _achar_aluno(aluno_id)
-    store.alunos.remove(aluno)
-    # remove também os registros do aluno
-    store.registros[:] = [r for r in store.registros if r.aluno_id != aluno_id]
+def remover_aluno(
+    aluno_id: int,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    aluno = aluno_do_professor(session, aluno_id, professor)
+    session.delete(aluno)  # os registros do aluno saem junto (cascade)
+    session.commit()
 
 
 @router.post("/{aluno_id}/sugestao", response_model=SugestaoIA)
-def gerar_sugestao_ia(aluno_id: int):
-    _achar_aluno(aluno_id)
-    registros = sorted(
-        (r for r in store.registros if r.aluno_id == aluno_id),
-        key=lambda r: (r.data, r.id),
-    )
+def gerar_sugestao_ia(
+    aluno_id: int,
+    session: Session = Depends(get_session),
+    professor: models.Professor = Depends(professor_atual),
+):
+    aluno_do_professor(session, aluno_id, professor)
+
+    registros = session.exec(
+        select(models.Registro)
+        .where(models.Registro.aluno_id == aluno_id)
+        .order_by(models.Registro.data, models.Registro.id)
+    ).all()
     if not registros:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "Aluno sem registros para analisar"
         )
 
-    habilidades = {h.id: h for h in store.habilidades}
+    habilidades = {h.id: h for h in session.exec(select(models.Habilidade)).all()}
     atuais = {r.id for r in registros_atuais(registros)}
 
     linhas = []
@@ -75,23 +105,8 @@ def gerar_sugestao_ia(aluno_id: int):
         hab = habilidades[r.habilidade_id]
         marca = " [NÍVEL ATUAL]" if r.id in atuais else ""
         linhas.append(
-            f"{r.data} | {hab.descricao} ({hab.componente}) | "
+            f"{r.data.isoformat()} | {hab.descricao} ({hab.componente}) | "
             f"{r.nivel}{marca} | {r.observacao or 'sem observação'}"
         )
 
-    try:
-        return tratar_erros_ia(lambda: ia.gerar_sugestao(linhas))
-    except ia.IAIndisponivel:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "IA não configurada")
-    except ia.IASobrecarregada:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "A IA está com alta demanda, tente novamente em instantes",
-        )
-    except ia.IALimiteExcedido:
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "Limite de uso da IA atingido, tente novamente em alguns minutos",
-        )
-    except ia.IAFalhou as erro:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(erro))
+    return tratar_erros_ia(lambda: ia.gerar_sugestao(linhas))

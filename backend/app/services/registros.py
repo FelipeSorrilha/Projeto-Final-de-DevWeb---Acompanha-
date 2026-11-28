@@ -1,4 +1,4 @@
-from app.schemas.registro import Registro
+from app.models import Registro
 
 
 def registros_atuais(registros: list[Registro]) -> list[Registro]:
